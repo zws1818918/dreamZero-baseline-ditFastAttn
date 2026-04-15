@@ -37,6 +37,8 @@ class Args:
     timeout_seconds: int = 50000  # 10 hours default, configurable
     model_path: str = "./checkpoints/dreamzero"
     enable_dit_cache: bool = False
+    enable_ast: bool = False
+    ast_share_schedule: str = ""
     index: int = 0
     max_chunk_size: int | None = None  # If None, use config value. Otherwise override max_chunk_size for inference.
 
@@ -740,6 +742,8 @@ def _health_check(connection: _server.ServerConnection, request: _server.Request
 def main(args: Args) -> None:
     # Set environment variable for DIT cache.
     os.environ["ENABLE_DIT_CACHE"] = "true" if args.enable_dit_cache else "false"
+    os.environ["ENABLE_AST"] = "true" if args.enable_ast else "false"
+    os.environ["AST_SHARE_SCHEDULE"] = args.ast_share_schedule
 
     # Use TE cuDNN backend for attention.
     os.environ["ATTENTION_BACKEND"] = "TE"

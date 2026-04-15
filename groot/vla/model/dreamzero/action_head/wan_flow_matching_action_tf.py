@@ -44,6 +44,7 @@ from transformers import PretrainedConfig
 from transformers.feature_extraction_utils import BatchFeature
 
 from groot.vla.model.n1_5.action_head.base_action_head import ActionHead
+from groot.vla.model.dreamzero.modules.ast_cache import ASTCache
 from groot.vla.model.dreamzero.modules.flow_match_scheduler import FlowMatchScheduler
 from groot.vla.model.dreamzero.modules.vram_management import enable_vram_management, AutoWrappedModule, AutoWrappedLinear
 from groot.vla.model.dreamzero.modules.wan_video_text_encoder import T5RelativeEmbedding, T5LayerNorm
@@ -221,6 +222,13 @@ class WANPolicyHead(ActionHead):
         else:
             self.dit_step_mask = [True, True, True, True, True, True, True, True, True, True, True, True, True, True, True, True]
         assert self.dit_step_mask[0] == True, "first step must be True"
+
+        self.enable_ast = os.getenv("ENABLE_AST", "false").lower() == "true"
+        raw_ast_schedule = os.getenv("AST_SHARE_SCHEDULE", "").strip()
+        self.ast_share_schedule: set[int] = (
+            {int(s) for s in raw_ast_schedule.split(",") if s} if raw_ast_schedule else set()
+        )
+        self._ast_cache: ASTCache | None = None
 
         self.normalize_video = v2.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5])
 
@@ -869,6 +877,8 @@ class WANPolicyHead(ActionHead):
         for index, prompt_emb in enumerate(context):
             kv_cache = kv_caches[index]
             crossattn_cache = crossattn_caches[index]
+            if self.enable_ast:
+                self.model._ast_cfg_branch = index
             if not kv_cache_metadata["update_kv_cache"] and self.trt_engine is not None:
                 obs_noise_pred, action_noise_pred = self.trt_engine(
                     noisy_input,
@@ -1126,6 +1136,12 @@ class WANPolicyHead(ActionHead):
                 dtype=noise_obs.dtype,
                 device=noise_obs.device,
             )
+            if self.enable_ast and self._ast_cache is None:
+                self._ast_cache = ASTCache(
+                    num_blocks=len(self.model.blocks),
+                    num_steps=self.num_inference_steps,
+                    share_schedule=self.ast_share_schedule,
+                )
 
         assert self.kv_cache1 is not None
         assert self.kv_cache_neg is not None
@@ -1139,6 +1155,11 @@ class WANPolicyHead(ActionHead):
         )
 
         start_kv_event.record()
+
+        if self.enable_ast:
+            self.model._ast_cache = self._ast_cache
+            self.model._ast_step_idx = -1
+            self.model._ast_cfg_branch = None
 
         if self.current_start_frame == 0:
             timestep = torch.ones([batch_size, 1], device=noise_obs.device, dtype=torch.int64) * 0
@@ -1223,9 +1244,11 @@ class WANPolicyHead(ActionHead):
 
         start_diffusion_events = [torch.cuda.Event(enable_timing=True) for _ in sample_scheduler.timesteps]
         end_diffusion_events = [torch.cuda.Event(enable_timing=True) for _ in sample_scheduler.timesteps]
-        prev_predictions = [] 
+        prev_predictions = []
         self.skip_countdown = 0
         dit_compute_steps = 0
+        if self.enable_ast and self._ast_cache is not None:
+            self._ast_cache.reset()
         for index, current_timestep in enumerate(sample_scheduler.timesteps):
             start_diffusion_events[index].record()
 
@@ -1249,6 +1272,8 @@ class WANPolicyHead(ActionHead):
             should_run_model = self.should_run_model(index, current_timestep, prev_predictions)
             if should_run_model:
                 dit_compute_steps += 1
+                if self.enable_ast:
+                    self.model._ast_step_idx = index
                 if self.current_start_frame + self.num_frame_per_block <= self.ys.shape[2]:
                     y = self.ys[:, :, self.current_start_frame : self.current_start_frame + self.num_frame_per_block]
                 else:
@@ -1334,6 +1359,10 @@ class WANPolicyHead(ActionHead):
                   f"Diffusion {diffusion_time:.2f} seconds, "
                   f"DIT Compute Steps {dit_compute_steps} steps, "
                   f"Scheduler {scheduler_time:.2f} seconds")
+            if self.enable_ast and self._ast_cache is not None:
+                total = self._ast_cache.n_compute + self._ast_cache.n_share
+                print(f"AST: compute={self._ast_cache.n_compute} share={self._ast_cache.n_share} "
+                      f"total={total} share_frac={self._ast_cache.n_share / max(total, 1):.3f}")
 
         return BatchFeature(data={"action_pred": latents_action, "video_pred": output.transpose(1, 2)})
     
@@ -1382,6 +1411,10 @@ class WANPolicyHead(ActionHead):
             import groot.control.tensorrt_utils as trt_utils
             model_path = LOAD_TRT_ENGINE
             self.trt_engine = trt_utils.load_tensorrt_engine(model_path, model_type="ar_14B")
+
+        if self.enable_ast and self.trt_engine is not None:
+            print("[AST] LOAD_TRT_ENGINE is active; disabling ENABLE_AST")
+            self.enable_ast = False
 
     def parallelize(self, device_mesh: DeviceMesh) -> None:
         ip_mesh = device_mesh["ip"]

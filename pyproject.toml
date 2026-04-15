@@ -40,7 +40,7 @@ dependencies = [
     "lmdb",
     "meshcat",
     "meshcat-shapes",
-    "rerun-sdk==0.21.0",
+    #"rerun-sdk==0.21.0",
     "pygame",
     "sshkeyboard",
     "msgpack",

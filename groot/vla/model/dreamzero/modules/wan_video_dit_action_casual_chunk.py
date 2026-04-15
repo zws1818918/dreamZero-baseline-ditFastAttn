@@ -1108,7 +1108,8 @@ class CausalWanAttentionBlock(nn.Module):
                  cross_attn_norm=False,
                  eps=1e-6,
                  num_action_per_block=32,
-                 num_state_per_block=1):
+                 num_state_per_block=1,
+                 layer_idx: int = 0):
         super().__init__()
         self.dim = dim
         self.ffn_dim = ffn_dim
@@ -1117,6 +1118,7 @@ class CausalWanAttentionBlock(nn.Module):
         self.qk_norm = qk_norm
         self.cross_attn_norm = cross_attn_norm
         self.eps = eps
+        self.layer_idx = layer_idx
 
         # layers
         self.norm1 = WanLayerNorm(dim, eps)
@@ -1184,17 +1186,31 @@ class CausalWanAttentionBlock(nn.Module):
                 aligned.append(part.repeat_interleave(repeat, dim=1)[:, :L])
         e = tuple(aligned)
 
-        # self-attention
-        y, updated_kv_cache = self.self_attn(
-            x=(self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2)),
-            freqs=freqs,
-            freqs_action=freqs_action,
-            freqs_state=freqs_state,
-            action_register_length=action_register_length,
-            kv_cache=kv_cache,
-            is_tf=is_tf,
-            current_start_frame=current_start_frame,
-        )
+        # self-attention (optionally short-circuited by AST cache)
+        ast_cache = getattr(self, "_ast_cache", None)
+        ast_step_idx = getattr(self, "_ast_step_idx", None)
+        ast_cfg_branch = getattr(self, "_ast_cfg_branch", None)
+        if (
+            ast_cache is not None
+            and ast_step_idx is not None
+            and ast_cfg_branch is not None
+            and ast_cache.should_share(self.layer_idx, ast_step_idx, ast_cfg_branch)
+        ):
+            y = ast_cache.get(self.layer_idx, ast_cfg_branch)
+            updated_kv_cache = kv_cache
+        else:
+            y, updated_kv_cache = self.self_attn(
+                x=(self.norm1(x) * (1 + e[1].squeeze(2)) + e[0].squeeze(2)),
+                freqs=freqs,
+                freqs_action=freqs_action,
+                freqs_state=freqs_state,
+                action_register_length=action_register_length,
+                kv_cache=kv_cache,
+                is_tf=is_tf,
+                current_start_frame=current_start_frame,
+            )
+            if ast_cache is not None and ast_step_idx is not None and ast_cfg_branch is not None:
+                ast_cache.put(self.layer_idx, ast_cfg_branch, ast_step_idx, y)
         x = x + (y * e[2].squeeze(2))
 
         # cross-attention & ffn function
@@ -1399,9 +1415,14 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         self.blocks = nn.ModuleList([
             CausalWanAttentionBlock(cross_attn_type, dim, ffn_dim, num_heads, frame_seqlen,
                                     self.local_attn_size, sink_size, num_frame_per_block, qk_norm, cross_attn_norm, eps,
-                                    num_action_per_block, num_state_per_block)
-            for _ in range(num_layers)
+                                    num_action_per_block, num_state_per_block,
+                                    layer_idx=i)
+            for i in range(num_layers)
         ])
+
+        self._ast_cache = None
+        self._ast_step_idx = None
+        self._ast_cfg_branch = None
 
         # head
         self.head = CausalHead(dim, out_dim, patch_size, eps)
@@ -1792,6 +1813,12 @@ class CausalWanModel(ModelMixin, ConfigMixin):
         if clip_feature is not None:
             clip_embedding = self.img_emb(clip_feature)
             context = torch.cat([clip_embedding, context], dim=1)
+
+        if self._ast_cache is not None:
+            for b in self.blocks:
+                b._ast_cache = self._ast_cache
+                b._ast_step_idx = self._ast_step_idx
+                b._ast_cfg_branch = self._ast_cfg_branch
 
         updated_kv_caches: list[torch.Tensor] = []
         for block_index, block in enumerate(self.blocks):
